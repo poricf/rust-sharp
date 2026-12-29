@@ -1,0 +1,69 @@
+// An abstract class, a constant, and ordinary Rust traits on classes.
+
+use std::fmt;
+
+abstract class Shape {
+    label: String;
+
+    new(label: &str) {
+        self.label = label.to_uppercase();
+    }
+
+    pub abstract fn area(&self) -> f64;
+
+    pub fn describe(&self) -> String {
+        format!("{} with area {:.2}", self.label, self.area())
+    }
+}
+
+#[derive(Clone, Debug)]
+class Circle : Shape {
+    const PI: f64 = 3.14159;
+
+    radius: f64;
+
+    pub new(radius: f64) : base("circle") {
+        self.radius = radius;
+    }
+
+    // A static method: no `self`.
+    pub fn unit() -> Self {
+        Self::new(1.0)
+    }
+
+    pub override fn area(&self) -> f64 {
+        Self::PI * self.radius * self.radius
+    }
+}
+
+class Square : Shape {
+    side: f64;
+
+    pub new(side: f64) : base("square") {
+        self.side = side;
+    }
+
+    pub override fn area(&self) -> f64 {
+        self.side * self.side
+    }
+}
+
+impl fmt::Display for Circle {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "a circle of radius {}", self.radius)
+    }
+}
+
+fn total(shapes: &[Box<dyn Shape>]) -> f64 {
+    shapes.iter().map(|s| s.area()).sum()
+}
+
+fn main() {
+    let circle = Circle::unit();
+    println!("{circle}");
+    let shapes: Vec<Box<dyn Shape>> = vec![Box::new(circle.clone()), Box::new(Square::new(3.0))];
+    for shape in &shapes {
+        println!("{}", shape.describe());
+    }
+    println!("total {:.2}", total(&shapes));
+}

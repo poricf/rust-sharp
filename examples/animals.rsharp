@@ -1,0 +1,83 @@
+// Inheritance, overriding, `base` calls and `dyn` in one page.
+
+pub class Animal {
+    name: String;
+    pub legs: u32 = 4;
+
+    pub new(name: &str) {
+        self.name = name.to_string();
+    }
+
+    pub virtual fn speak(&self) -> String {
+        "...".to_string()
+    }
+
+    // A base method that calls an overridden one.
+    pub fn introduce(&self) -> String {
+        format!("{} says {}", self.name, self.speak())
+    }
+
+    pub fn rename(&mut self, name: &str) {
+        self.name = name.to_string();
+    }
+}
+
+pub class Dog : Animal {
+    tricks: Vec<String> = Vec::new();
+
+    pub new(name: &str) : base(name) {
+        self.tricks.push("sit".to_string());
+    }
+
+    pub override fn speak(&self) -> String {
+        "Woof".to_string()
+    }
+
+    pub fn learn(&mut self, trick: &str) {
+        self.tricks.push(trick.to_string());
+    }
+
+    pub fn show(&self) -> String {
+        format!("{} can {}", self.name, self.tricks.join(" and "))
+    }
+}
+
+pub class Puppy : Dog {
+    pub new(name: &str) : base(name) {}
+
+    pub override fn speak(&self) -> String {
+        format!("{}! (but tiny)", base.speak())
+    }
+}
+
+pub class Bird : Animal {
+    pub new(name: &str) : base(name) {
+        self.legs = 2;
+    }
+
+    pub override fn speak(&self) -> String {
+        "Tweet".to_string()
+    }
+}
+
+fn greet(animal: &dyn Animal) {
+    println!("{}", animal.introduce());
+}
+
+fn main() {
+    let mut rex = Dog::new("Rex");
+    rex.learn("roll over");
+    rex.rename("Max");
+    println!("{}", rex.show());
+
+    let farm: Vec<Box<dyn Animal>> = vec![
+        Box::new(rex),
+        Box::new(Puppy::new("Bit")),
+        Box::new(Bird::new("Kiwi")),
+        Box::new(Animal::new("Thing")),
+    ];
+    for animal in &farm {
+        greet(animal.as_ref());
+    }
+    println!("A bird has {} legs", Bird::new("Kiwi").legs);
+}

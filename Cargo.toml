@@ -1,0 +1,17 @@
+[package]
+name = "rust-sharp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Rust with classes and inheritance, translated to plain Rust"
+license = "MIT"
+repository = "https://github.com/poricf/rust-sharp"
+keywords = ["language", "transpiler", "classes", "inheritance"]
+categories = ["compilers", "development-tools"]
+
+[lib]
+name = "rust_sharp"
+
+[[bin]]
+name = "rsharp"
+path = "src/main.rs"
