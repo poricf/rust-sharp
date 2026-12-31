@@ -1,8 +1,14 @@
+mod json;
+mod report;
+
+use report::Report;
+use rust_sharp::Translation;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HELP: &str = "\
@@ -35,7 +41,7 @@ fn run(args: &[OsString]) -> Result<ExitCode, String> {
     match words.as_slice() {
         [] | ["help" | "--help" | "-h"] => println!("{HELP}"),
         ["--version" | "-V"] => println!("rsharp {}", env!("CARGO_PKG_VERSION")),
-        ["emit", _] => print!("{}", translate(Path::new(&args[1]))?),
+        ["emit", _] => print!("{}", translate(Path::new(&args[1]))?.1.rust()),
         ["build", _] => {
             let file = Path::new(&args[1]);
             let name = file.file_stem().unwrap_or_default();
@@ -49,31 +55,41 @@ fn run(args: &[OsString]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn translate(file: &Path) -> Result<String, String> {
+/// The source of a file and its translation.
+fn translate(file: &Path) -> Result<(String, Translation), String> {
     let shown = file.display();
     let src = fs::read_to_string(file).map_err(|e| format!("error: {shown}: {e}"))?;
-    rust_sharp::transpile(&src).map_err(|e| format!("error: {shown}:{e}"))
+    let translation = rust_sharp::translate(&src).map_err(|e| format!("error: {shown}:{e}"))?;
+    Ok((src, translation))
 }
 
 fn compile(file: &Path, output: &Path) -> Result<(), String> {
-    let rust = translate(file)?;
+    let (src, translation) = translate(file)?;
     let dir = TempDir::new()?;
     let main = dir.0.join("main.rs");
-    fs::write(&main, rust).map_err(|e| format!("error: {}: {e}", main.display()))?;
+    fs::write(&main, translation.rust()).map_err(|e| format!("error: {}: {e}", main.display()))?;
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let status = Command::new(&rustc)
-        .args(["--edition", "2021", "-o"])
+    let result = Command::new(&rustc)
+        .args(["--edition", "2021", "--error-format=json", "-o"])
         .arg(output)
         .arg(&main)
-        .status()
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|child| child.wait_with_output())
         .map_err(|e| format!("error: could not run {}: {e}", rustc.to_string_lossy()))?;
-    if status.success() {
+
+    let shown = file.display().to_string();
+    let generated = main.display().to_string();
+    let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let color = std::io::stderr().is_terminal() && !no_color;
+    let mut report = Report::new(&shown, &src, &translation, &generated, color);
+    for line in String::from_utf8_lossy(&result.stderr).lines() {
+        eprint!("{}", report.line(line));
+    }
+    if result.status.success() {
         return Ok(());
     }
-    Err(format!(
-        "error: rustc rejected the translation; see it with `rsharp emit {}`",
-        file.display()
-    ))
+    Err(report.summary())
 }
 
 fn run_program(file: &Path, args: &[OsString]) -> Result<ExitCode, String> {

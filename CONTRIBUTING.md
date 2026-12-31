@@ -17,9 +17,13 @@ There are no dependencies apart from Rust.
 | `src/lexer.rs` | splits the source into tokens |
 | `src/parser.rs` | finds the classes and their members |
 | `src/codegen.rs` | checks the classes and writes the Rust |
+| `src/source_map.rs` | remembers which source the Rust came from |
 | `src/main.rs` | the `rsharp` command |
+| `src/report.rs` | shows rustc's errors on the source |
+| `src/json.rs` | reads the JSON that rustc writes |
 | `tests/programs.rs` | compiles and runs real programs |
 | `tests/errors.rs` | checks every error message and its position |
+| `tests/rustc_errors.rs` | checks where errors from rustc are shown |
 | `examples/` | programs with their expected output |
 
 `rsharp emit FILE` shows the Rust that a program becomes. It is the quickest way to understand a bug.
