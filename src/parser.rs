@@ -8,6 +8,9 @@ use std::ops::Range;
 /// A range of token indices.
 pub type Span = Range<usize>;
 
+/// A range of bytes in the source.
+pub type Bytes = Range<usize>;
+
 pub struct Class {
     pub name: String,
     pub offset: usize,
@@ -28,7 +31,8 @@ pub struct Base {
 }
 
 pub struct Field {
-    pub lead: String,
+    /// The comments and attributes in front.
+    pub lead: Bytes,
     pub vis: String,
     pub name: String,
     pub offset: usize,
@@ -37,7 +41,7 @@ pub struct Field {
 }
 
 pub struct Ctor {
-    pub lead: String,
+    pub lead: Bytes,
     pub vis: String,
     pub offset: usize,
     pub params: Vec<Param>,
@@ -49,6 +53,8 @@ pub struct Param {
     /// `None` when the parameter is a pattern such as `(a, b)`.
     pub name: Option<String>,
     pub offset: usize,
+    /// The pattern, without a leading `mut`.
+    pub pattern: Bytes,
     pub is_mut: bool,
     pub ty: Span,
 }
@@ -62,7 +68,7 @@ pub enum Dispatch {
 }
 
 pub struct Method {
-    pub lead: String,
+    pub lead: Bytes,
     pub cfgs: Vec<Span>,
     pub vis: String,
     pub dispatch: Dispatch,
@@ -81,7 +87,7 @@ pub struct Method {
 }
 
 pub struct Const {
-    pub lead: String,
+    pub lead: Bytes,
     pub name: String,
     pub span: Span,
 }
@@ -260,7 +266,9 @@ impl<'a> Parser<'a> {
                 cfgs.push(start..self.pos);
             }
         }
-        let lead = self.src[lead_start..self.offset()].trim().to_string();
+        let lead = &self.src[lead_start..self.offset()];
+        let lead_start = lead_start + lead.len() - lead.trim_start().len();
+        let lead = lead_start..lead_start + lead.trim().len();
         let start = self.pos;
         let vis = self.vis();
 
@@ -284,11 +292,11 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn field(&mut self, lead: String, vis: String) -> Result<Field, Error> {
+    fn field(&mut self, lead: Bytes, vis: String) -> Result<Field, Error> {
         let offset = self.offset();
         let name = self.ident("a field name")?;
         self.expect(":")?;
-        let ty = self.until(&["=", ";", ","], true)?;
+        let ty = self.ty(&["=", ";", ","])?;
         if self.text(self.pos) == "," {
             return Err(self.error("fields in a class end with `;`"));
         }
@@ -308,7 +316,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn ctor(&mut self, lead: String, vis: String) -> Result<Ctor, Error> {
+    fn ctor(&mut self, lead: Bytes, vis: String) -> Result<Ctor, Error> {
         let offset = self.offset();
         self.expect("new")?;
         let (receiver, params) = self.params()?;
@@ -339,7 +347,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn method(&mut self, lead: String, cfgs: Vec<Span>, vis: String) -> Result<Method, Error> {
+    fn method(&mut self, lead: Bytes, cfgs: Vec<Span>, vis: String) -> Result<Method, Error> {
         let mut dispatch = Dispatch::Plain;
         let mut qualifiers = String::new();
         while !self.eat("fn") {
@@ -377,7 +385,7 @@ impl<'a> Parser<'a> {
         }
         let ret = if self.text(self.pos) == "-" && self.text(self.pos + 1) == ">" {
             self.pos += 2;
-            Some(self.until(&["{", ";", "where"], true)?)
+            Some(self.ty(&["{", ";", "where"])?)
         } else {
             None
         };
@@ -436,14 +444,17 @@ impl<'a> Parser<'a> {
                 receiver = Some(words.join(" ").replace("& ", "&"));
             } else {
                 self.pos += 1;
-                let ty = self.until(&[",", ")"], true)?;
+                let ty = self.ty(&[",", ")"])?;
                 if is_self {
                     receiver = Some("self: _".to_string());
                 } else {
                     let is_mut = self.text(pattern.start) == "mut";
                     let name = pattern.start + usize::from(is_mut);
                     let simple = pattern.len() == 1 + usize::from(is_mut) && self.is_ident(name);
+                    let end = self.tokens[pattern.end - 1].end;
+                    let bytes = self.tokens[name].start.min(end)..end;
                     params.push(Param {
+                        pattern: bytes,
                         name: simple
                             .then(|| self.text(name).to_string())
                             .filter(|n| n != "_"),
@@ -482,6 +493,15 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         self.pos += self.group_len()?;
         Ok(start..self.pos)
+    }
+
+    /// A type, up to the first of `stops`.
+    fn ty(&mut self, stops: &[&str]) -> Result<Span, Error> {
+        let span = self.until(stops, true)?;
+        if span.is_empty() {
+            return Err(self.error("expected a type"));
+        }
+        Ok(span)
     }
 
     /// Advance to the first of `stops` outside any brackets. In a type,

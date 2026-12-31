@@ -40,6 +40,7 @@ fn fields() {
         "field `x` needs a default, or class `A` needs a constructor `new(...)`",
     );
     check("class A { x: u8@, }", "fields in a class end with `;`");
+    check("class A { x: @= 1; }", "expected a type");
 }
 
 #[test]
@@ -69,6 +70,8 @@ fn methods() {
         "there is no base method `g`; inherited fields are on `self`",
     );
     check("class A { fn @f(&self); }", "this method needs a body");
+    check("class A { fn f(&self, x: @) {} }", "expected a type");
+    check("class A { fn f(&self) -> @{} }", "expected a type");
 }
 
 #[test]

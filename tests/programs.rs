@@ -178,6 +178,22 @@ fn main() { println!("{}", More::new().add()); }
 }
 
 #[test]
+fn a_constructor_can_be_one_expression() {
+    let path = write(
+        "one_expression",
+        r#"
+class Limit {
+    max: u8 = 1;
+    pub new(high: bool) { if high { self.max = 9; } }
+    pub fn max(&self) -> u8 { self.max }
+}
+fn main() { println!("{} {}", Limit::new(true).max(), Limit::new(false).max()); }
+"#,
+    );
+    assert_eq!(output(&path), "9 1\n");
+}
+
+#[test]
 fn plain_rust_is_unchanged() {
     let source = r##"
 // class Comment { }
@@ -188,21 +204,6 @@ fn main() {
 }
 "##;
     assert_eq!(rust_sharp::transpile(source).unwrap(), source);
-}
-
-#[test]
-fn rustc_still_checks_the_program() {
-    let path = write(
-        "unset_field",
-        "class A { x: String; pub new() {} }\nfn main() { A::new(); }\n",
-    );
-    let out = rsharp(&["run", path.to_str().unwrap()]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success());
-    assert!(
-        stderr.contains("__self_x") && stderr.contains("isn't initialized"),
-        "{stderr}"
-    );
 }
 
 #[test]

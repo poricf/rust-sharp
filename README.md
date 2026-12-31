@@ -92,11 +92,24 @@ A class becomes a struct with all its fields, inherited ones included. Each clas
 
 Each class also gets a trait, and `dyn Animal` becomes `dyn AnimalClass`.
 
+`rsharp` remembers where every part of the translation came from, so errors from rustc point at your code:
+
+```text
+error[E0381]: this constructor does not set field `legs`
+ --> animals.rsharp:5:9
+  |
+3 |     legs: u32;
+  |     ---- field declared here but left uninitialized
+4 |
+5 |     pub new(name: String) {
+  |         ^^^ `self.legs` must have a value when this ends
+```
+
 ## Not there yet
 
 - Generic classes, such as `class Stack<T>`
 - Classes split over several files, or inside a `mod`
-- rustc errors that point at the `.rsharp` line instead of the translated one
+- Panic messages that point at the `.rsharp` line instead of the translated one
 - Checking whether a `dyn Animal` is a `Dog`
 - Cargo projects and editor support
 

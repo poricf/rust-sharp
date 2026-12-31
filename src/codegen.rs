@@ -6,7 +6,8 @@
 //! A trait per class, `AnimalClass` for `Animal`, is what `dyn Animal` means.
 
 use crate::lexer::{Kind, Token};
-use crate::parser::{Class, Ctor, Dispatch, Field, Method, Param, Span};
+use crate::parser::{Bytes, Class, Ctor, Dispatch, Field, Method, Param, Span};
+use crate::source_map::{Code, Translation};
 use crate::Error;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -14,7 +15,7 @@ use std::fmt::Write;
 
 const ALLOW: &str = "#[allow(dead_code, non_snake_case, clippy::all)]\n";
 
-pub fn generate(src: &str, tokens: &[Token], classes: &[Class]) -> Result<String, Error> {
+pub fn generate(src: &str, tokens: &[Token], classes: &[Class]) -> Result<Translation, Error> {
     let mut by_name = HashMap::new();
     for class in classes {
         if by_name.insert(class.name.as_str(), class).is_some() {
@@ -31,18 +32,22 @@ pub fn generate(src: &str, tokens: &[Token], classes: &[Class]) -> Result<String
         gen.check(class)?;
     }
 
-    let mut out = String::new();
+    let mut out = Code::default();
     let mut next = 0;
     let mut copied = 0;
     for class in classes {
         let start = tokens[class.span.start].start;
-        out.push_str(&gen.render_from(copied, next..class.span.start, start, &Scope::Outside)?);
-        out.push_str(&gen.class(class)?);
+        let before = next..class.span.start;
+        gen.render_from(&mut out, copied, before, start, &Scope::Outside)?;
+        gen.class(&mut out, class)?;
         next = class.span.end;
         copied = tokens[next - 1].end;
     }
-    out.push_str(&gen.render_from(copied, next..tokens.len(), src.len(), &Scope::Outside)?);
-    Ok(out)
+    let after = next..tokens.len();
+    gen.render_from(&mut out, copied, after, src.len(), &Scope::Outside)?;
+    let mut translation = out.finish();
+    translation.classes = classes.iter().map(|c| c.name.clone()).collect();
+    Ok(translation)
 }
 
 /// Where a piece of source is being copied to.
@@ -258,25 +263,35 @@ impl<'a> Gen<'a> {
 
     // ---- output -------------------------------------------------------
 
-    fn class(&self, class: &'a Class) -> Result<String, Error> {
-        let mut out = String::new();
+    fn class(&self, out: &mut Code, class: &'a Class) -> Result<(), Error> {
         let vis = spaced(&class.vis);
         let name = &class.name;
+        let at_class = name_at(class.offset, name);
+        out.set_anchor(at_class.clone());
+        let keyword = if class.is_abstract { "enum" } else { "struct" };
+        let _ = write!(out, "{vis}{keyword} ");
+        out.copy(self.src, at_class.clone());
         if class.is_abstract {
             // No values, so an abstract class cannot be created.
-            let _ = writeln!(out, "{vis}enum {name} {{}}\n");
+            out.push_str(" {}\n\n");
         } else {
-            let _ = writeln!(out, "{vis}struct {name} {{");
+            out.push_str(" {\n");
             for f in self.fields(class) {
-                let ty = self.render(f.ty.clone(), &Scope::Outside)?;
-                push_lead(&mut out, &f.lead);
-                let _ = writeln!(out, "    {}{}: {ty},", spaced(&f.vis), f.name);
+                let at_field = name_at(f.offset, &f.name);
+                out.set_anchor(at_field.clone());
+                self.lead(out, &f.lead);
+                let _ = write!(out, "    {}", spaced(&f.vis));
+                out.copy(self.src, at_field);
+                out.push_str(": ");
+                self.render(out, &f.ty, &Scope::Outside)?;
+                out.push_str(",\n");
             }
+            out.set_anchor(at_class.clone());
             out.push_str("}\n\n");
         }
 
         let _ = writeln!(out, "{ALLOW}impl {name} {{");
-        self.ctor(&mut out, class)?;
+        self.ctor(out, class)?;
         let base_calls = RefCell::new(BTreeSet::new());
         let own = Scope::Method {
             owner: class,
@@ -284,32 +299,35 @@ impl<'a> Gen<'a> {
             base_calls: &base_calls,
         };
         for c in &class.consts {
-            push_lead(&mut out, &c.lead);
-            let _ = writeln!(out, "    {}", self.render(c.span.clone(), &own)?);
+            self.lead(out, &c.lead);
+            out.push_str("    ");
+            self.render(out, &c.span, &own)?;
+            out.push_str("\n");
         }
         for m in class.methods.iter().filter(|m| m.receiver.is_none()) {
-            self.method(&mut out, m, &m.name, &m.vis, &own)?;
+            self.method(out, m, None, &m.vis, &own)?;
         }
         if !class.is_abstract {
-            self.instance_methods(&mut out, class, &base_calls)?;
+            self.instance_methods(out, class, &base_calls)?;
         }
+        out.set_anchor(at_class.clone());
         out.push_str("}\n\n");
 
-        self.class_trait(&mut out, class)?;
+        self.class_trait(out, class)?;
         if !class.is_abstract {
             for c in self.chain(class) {
-                self.trait_impl(&mut out, class, c)?;
+                self.trait_impl(out, class, c)?;
             }
         }
-        out.truncate(out.trim_end().len());
-        Ok(out)
+        out.trim_end();
+        Ok(())
     }
 
     /// `new` builds the value. `__new` computes the fields, so a derived
     /// class can run its base's constructor without a base value.
-    fn ctor(&self, out: &mut String, class: &'a Class) -> Result<(), Error> {
+    fn ctor(&self, out: &mut Code, class: &'a Class) -> Result<(), Error> {
         let implicit = Ctor {
-            lead: String::new(),
+            lead: 0..0,
             vis: "pub".to_string(),
             offset: class.offset,
             params: Vec::new(),
@@ -318,70 +336,73 @@ impl<'a> Gen<'a> {
         };
         let has_new = class.methods.iter().any(|m| m.name == "new");
         let ctor = class.ctor.as_ref().unwrap_or(&implicit);
+        let at_ctor = match &class.ctor {
+            Some(ctor) => name_at(ctor.offset, "new"),
+            None => name_at(class.offset, &class.name),
+        };
+        out.set_anchor(at_ctor.clone());
         let fields = self.fields(class);
 
         if !class.is_abstract && !has_new {
-            push_lead(out, &ctor.lead);
-            let params = self.params(&ctor.params, false)?;
+            self.lead(out, &ctor.lead);
+            let _ = write!(out, "    {}fn new(", spaced(&ctor.vis));
+            self.params(out, &ctor.params, false)?;
             let args = arg_names(&ctor.params);
-            let locals: String = fields
-                .iter()
-                .map(|f| format!("__self_{}, ", f.name))
-                .collect();
+            let locals = field_locals(&fields, "");
             let inits: Vec<_> = fields
                 .iter()
                 .map(|f| format!("{0}: __self_{0}", f.name))
                 .collect();
             let _ = writeln!(
                 out,
-                "    {}fn new({params}) -> Self {{\n        let ({locals}) = Self::__new({args});\n        Self {{ {} }}\n    }}\n",
-                spaced(&ctor.vis),
+                ") -> Self {{\n        let ({locals}) = Self::__new({args});\n        Self {{ {} }}\n    }}\n",
                 inits.join(", ")
             );
         }
 
-        let mut types = String::new();
+        out.push_str("    #[allow(unused_mut, unused_assignments, unused_braces)]\n    fn __new(");
+        self.params(out, &ctor.params, true)?;
+        out.push_str(") -> (");
         for f in &fields {
-            let _ = write!(types, "{}, ", self.render(f.ty.clone(), &Scope::Outside)?);
+            self.render(out, &f.ty, &Scope::Outside)?;
+            out.push_str(", ");
         }
-        let params = self.params(&ctor.params, true)?;
-        let _ = writeln!(
-            out,
-            "    #[allow(unused_mut, unused_assignments)]\n    fn __new({params}) -> ({types}) {{"
-        );
+        out.push_str(") {\n");
         if let Some(base) = self.base(class) {
-            let args = match &ctor.base_args {
-                Some(span) => self.render(span.clone(), &Scope::BeforeFields)?,
-                None => String::new(),
-            };
-            let locals: String = self
-                .fields(base)
-                .iter()
-                .map(|f| format!("mut __self_{}, ", f.name))
-                .collect();
-            let _ = writeln!(
-                out,
-                "        let ({locals}) = {}::__new({args});",
-                base.name
-            );
+            let locals = field_locals(&self.fields(base), "mut ");
+            let _ = write!(out, "        let ({locals}) = ");
+            let base_new = format!("{}::__new", base.name);
+            match &ctor.base_args {
+                Some(args) => {
+                    // The two tokens before the arguments are `base` and `(`.
+                    let word = &self.tokens[args.start - 2];
+                    out.replace(&base_new, word.start..word.end);
+                }
+                None => out.push_str(&base_new),
+            }
+            out.push_str("(");
+            if let Some(args) = &ctor.base_args {
+                self.render(out, args, &Scope::BeforeFields)?;
+            }
+            out.push_str(");\n");
         }
         for f in &class.fields {
-            let ty = self.render(f.ty.clone(), &Scope::Outside)?;
-            let _ = write!(out, "        let mut __self_{}: {ty}", f.name);
+            out.set_anchor(name_at(f.offset, &f.name));
+            let _ = write!(out, "        let mut __self_{}: ", f.name);
+            self.render(out, &f.ty, &Scope::Outside)?;
             if let Some(default) = &f.default {
-                let value = self.render(default.clone(), &Scope::BeforeFields)?;
-                let _ = write!(out, " = {value}");
+                out.push_str(" = ");
+                self.render(out, default, &Scope::BeforeFields)?;
             }
             out.push_str(";\n");
         }
+        out.set_anchor(at_ctor);
         if !ctor.body.is_empty() {
-            let body = self.render(ctor.body.clone(), &Scope::Ctor(class))?;
-            let _ = writeln!(out, "        {body}");
+            out.push_str("        ");
+            self.render(out, &ctor.body, &Scope::Ctor(class))?;
+            out.push_str("\n");
         }
-        let locals: String = fields
-            .iter()
-            .map(|f| format!("__self_{}, ", f.name))
-            .collect();
+        let locals = field_locals(&fields, "");
         let _ = writeln!(out, "        ({locals})\n    }}\n");
         Ok(())
     }
@@ -390,7 +411,7 @@ impl<'a> Gen<'a> {
     /// `base.method()` call reaches.
     fn instance_methods(
         &self,
-        out: &mut String,
+        out: &mut Code,
         class: &'a Class,
         base_calls: &RefCell<BTreeSet<(String, String)>>,
     ) -> Result<(), Error> {
@@ -402,7 +423,7 @@ impl<'a> Gen<'a> {
                 target: class,
                 base_calls,
             };
-            self.method(out, method, name, &origin.vis, &scope)?;
+            self.method(out, method, None, &origin.vis, &scope)?;
         }
         let mut done = BTreeSet::new();
         loop {
@@ -417,32 +438,36 @@ impl<'a> Gen<'a> {
                 target: class,
                 base_calls,
             };
-            self.method(out, method, &base_name(owner, &name), "", &scope)?;
+            let rename = base_name(owner, &name);
+            self.method(out, method, Some(&rename), "", &scope)?;
             done.insert((owner_name, name));
         }
     }
 
     fn method(
         &self,
-        out: &mut String,
+        out: &mut Code,
         method: &Method,
-        name: &str,
+        rename: Option<&str>,
         vis: &str,
         scope: &Scope<'a>,
     ) -> Result<(), Error> {
         let body = method
             .body
-            .clone()
+            .as_ref()
             .expect("abstract methods are not written");
-        push_lead(out, &method.lead);
-        let signature = self.render(method.signature.clone(), scope)?;
-        let body = self.render(body, scope)?;
-        let qualifiers = &method.qualifiers;
-        let _ = writeln!(
-            out,
-            "    {}{qualifiers}fn {name}{signature} {body}\n",
-            spaced(vis)
-        );
+        let at_name = name_at(method.offset, &method.name);
+        out.set_anchor(at_name.clone());
+        self.lead(out, &method.lead);
+        let _ = write!(out, "    {}{}fn ", spaced(vis), method.qualifiers);
+        match rename {
+            Some(name) => out.replace(name, at_name),
+            None => out.copy(self.src, at_name),
+        }
+        self.render(out, &method.signature, scope)?;
+        out.push_str(" ");
+        self.render(out, body, scope)?;
+        out.push_str("\n\n");
         Ok(())
     }
 
@@ -464,7 +489,7 @@ impl<'a> Gen<'a> {
                 .any(|i| matches!(self.text(i), "Self" | "impl"))
     }
 
-    fn class_trait(&self, out: &mut String, class: &'a Class) -> Result<(), Error> {
+    fn class_trait(&self, out: &mut Code, class: &'a Class) -> Result<(), Error> {
         let supertrait = match self.base(class) {
             Some(base) => format!(": {}", trait_name(&base.name)),
             None => String::new(),
@@ -476,50 +501,68 @@ impl<'a> Gen<'a> {
             trait_name(&class.name)
         );
         for m in self.dyn_methods(class) {
-            let _ = writeln!(out, "    {};", self.dyn_signature(m)?);
+            out.push_str("    ");
+            self.dyn_signature(out, m)?;
+            out.push_str(";\n");
         }
+        out.set_anchor(name_at(class.offset, &class.name));
         out.push_str("}\n\n");
         Ok(())
     }
 
-    fn trait_impl(&self, out: &mut String, class: &Class, of: &'a Class) -> Result<(), Error> {
+    fn trait_impl(&self, out: &mut Code, class: &Class, of: &'a Class) -> Result<(), Error> {
         let name = &class.name;
         let _ = writeln!(out, "{ALLOW}impl {} for {name} {{", trait_name(&of.name));
         for m in self.dyn_methods(of) {
             let args = arg_names(&m.params);
-            let signature = self.dyn_signature(m)?;
-            let _ = writeln!(
-                out,
-                "    {signature} {{ {name}::{}(self, {args}) }}",
-                m.name
-            );
+            out.push_str("    ");
+            self.dyn_signature(out, m)?;
+            let _ = writeln!(out, " {{ {name}::{}(self, {args}) }}", m.name);
         }
+        out.set_anchor(name_at(class.offset, name));
         out.push_str("}\n\n");
         Ok(())
     }
 
-    fn dyn_signature(&self, m: &Method) -> Result<String, Error> {
-        let mut out = String::new();
+    fn dyn_signature(&self, out: &mut Code, m: &Method) -> Result<(), Error> {
+        let at_name = name_at(m.offset, &m.name);
+        out.set_anchor(at_name.clone());
         for cfg in &m.cfgs {
-            let _ = write!(out, "{} ", self.render(cfg.clone(), &Scope::Outside)?);
+            self.render(out, cfg, &Scope::Outside)?;
+            out.push_str(" ");
         }
-        let receiver = m.receiver.as_deref().unwrap_or_default();
-        let params = self.params(&m.params, false)?;
-        let _ = write!(out, "fn {}({receiver}, {params})", m.name);
+        out.push_str("fn ");
+        out.copy(self.src, at_name);
+        let _ = write!(out, "({}, ", m.receiver.as_deref().unwrap_or_default());
+        self.params(out, &m.params, false)?;
+        out.push_str(")");
         if let Some(ret) = &m.ret {
-            let _ = write!(out, " -> {}", self.render(ret.clone(), &Scope::Outside)?);
+            out.push_str(" -> ");
+            self.render(out, ret, &Scope::Outside)?;
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn params(&self, params: &[Param], keep_mut: bool) -> Result<String, Error> {
-        let mut out = Vec::new();
+    fn params(&self, out: &mut Code, params: &[Param], keep_mut: bool) -> Result<(), Error> {
         for (i, p) in params.iter().enumerate() {
-            let ty = self.render(p.ty.clone(), &Scope::Outside)?;
+            let comma = if i > 0 { ", " } else { "" };
             let prefix = if keep_mut && p.is_mut { "mut " } else { "" };
-            out.push(format!("{prefix}{}: {ty}", arg_name(i, p)));
+            let _ = write!(out, "{comma}{prefix}");
+            out.replace(&arg_name(i, p), p.pattern.clone());
+            out.push_str(": ");
+            self.render(out, &p.ty, &Scope::Outside)?;
         }
-        Ok(out.join(", "))
+        Ok(())
+    }
+
+    /// Comments and attributes, on their own lines: a line comment would hide
+    /// whatever followed it.
+    fn lead(&self, out: &mut Code, lead: &Bytes) {
+        if !lead.is_empty() {
+            out.push_str("    ");
+            out.copy(self.src, lead.clone());
+            out.push_str("\n");
+        }
     }
 
     // ---- copying source -----------------------------------------------
@@ -532,39 +575,41 @@ impl<'a> Gen<'a> {
         self.tokens.get(i).is_some_and(|t| t.kind == Kind::Ident)
     }
 
-    fn render(&self, span: Span, scope: &Scope<'a>) -> Result<String, Error> {
+    fn render(&self, out: &mut Code, span: &Span, scope: &Scope<'a>) -> Result<(), Error> {
         if span.is_empty() {
-            return Ok(String::new());
+            return Ok(());
         }
         let start = self.tokens[span.start].start;
         let end = self.tokens[span.end - 1].end;
-        self.render_from(start, span, end, scope)
+        self.render_from(out, start, span.clone(), end, scope)
     }
 
     /// Copy the source from byte `from` to byte `to`, replacing what `scope`
     /// gives a meaning to. `span` is the tokens in between.
     fn render_from(
         &self,
+        out: &mut Code,
         from: usize,
         span: Span,
         to: usize,
         scope: &Scope<'a>,
-    ) -> Result<String, Error> {
-        let mut out = String::new();
+    ) -> Result<(), Error> {
         let mut copied = from;
         let mut i = span.start;
         while i < span.end {
             if let Some((text, len)) = self.replace(i, scope)? {
-                out.push_str(&self.src[copied..self.tokens[i].start]);
-                out.push_str(&text);
-                copied = self.tokens[i + len - 1].end;
+                let start = self.tokens[i].start;
+                let end = self.tokens[i + len - 1].end;
+                out.copy(self.src, copied..start);
+                out.replace(&text, start..end);
+                copied = end;
                 i += len;
             } else {
                 i += 1;
             }
         }
-        out.push_str(&self.src[copied..to]);
-        Ok(out)
+        out.copy(self.src, copied..to);
+        Ok(())
     }
 
     /// The replacement for the tokens at `i`, and how many it covers.
@@ -680,10 +725,15 @@ fn spaced(word: &str) -> String {
     }
 }
 
-/// Comments and attributes, on their own lines: a line comment would hide
-/// whatever followed it.
-fn push_lead(out: &mut String, lead: &str) {
-    if !lead.is_empty() {
-        let _ = writeln!(out, "    {lead}");
-    }
+/// `__self_x, __self_y, `: the locals that hold the fields.
+fn field_locals(fields: &[&Field], prefix: &str) -> String {
+    fields
+        .iter()
+        .map(|f| format!("{prefix}__self_{}, ", f.name))
+        .collect()
+}
+
+/// The bytes of a name that starts at `offset`.
+fn name_at(offset: usize, name: &str) -> Bytes {
+    offset..offset + name.len()
 }

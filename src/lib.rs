@@ -1,12 +1,15 @@
 //! Rust Sharp: Rust with classes and inheritance.
 //!
 //! [`transpile`] turns Rust Sharp source into plain Rust. Everything that is
-//! not a class is copied through unchanged.
+//! not a class is copied through unchanged. [`translate`] does the same and
+//! also remembers where each part came from.
 
 mod codegen;
 mod lexer;
 mod parser;
+mod source_map;
 
+pub use source_map::{Location, Translation};
 use std::fmt;
 
 /// A problem in Rust Sharp source.
@@ -61,6 +64,11 @@ impl std::error::Error for Error {}
 
 /// Translate one Rust Sharp file to Rust.
 pub fn transpile(src: &str) -> Result<String, Error> {
+    translate(src).map(Translation::into_rust)
+}
+
+/// Translate one Rust Sharp file to Rust that can be traced back to it.
+pub fn translate(src: &str) -> Result<Translation, Error> {
     lexer::lex(src)
         .and_then(|tokens| {
             let classes = parser::parse(src, &tokens)?;
